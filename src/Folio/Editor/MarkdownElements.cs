@@ -24,6 +24,9 @@ public sealed class MarkdownElementGenerator : VisualLineElementGenerator
     string? _diagramSource;
     int _diagramLength, _diagramHash;
     bool _diagramPreview;
+    // Tabelle in dieser Zeile: ganzer Block wird durch das Raster ersetzt
+    MdTable? _table;
+    int _tableLength;
 
     public MarkdownElementGenerator(FolioEditor editor) => _editor = editor;
 
@@ -33,6 +36,7 @@ public sealed class MarkdownElementGenerator : VisualLineElementGenerator
         _diagramSource = null;
         _diagramLength = 0;
         _diagramPreview = false;
+        _table = null;
         _items.Clear();
         var line = context.VisualLine.FirstDocumentLine;
         _lineNumber = line.LineNumber;
@@ -46,6 +50,13 @@ public sealed class MarkdownElementGenerator : VisualLineElementGenerator
 
         var info = a.Line(_lineNumber);
         if (info is { IsDiagram: true, Closed: true, Kind: MdLineKind.CodeFence } && TryDiagram(context, info, revealed)) return;
+        if (info is { IsTable: true } && _lineNumber == info.BlockFirst && _editor.IsTableRendered(info)
+            && a.TableAt(_lineNumber) is { } table && info.BlockLast <= context.Document.LineCount)
+        {
+            _table = table;
+            _tableLength = context.Document.GetLineByNumber(info.BlockLast).EndOffset - line.Offset;
+            return;
+        }
 
         // Zäune von Codeblöcken: ``` bzw. ~~~ ausblenden (die Sprache bleibt als kleines Etikett stehen)
         if (!revealed && info is { Kind: MdLineKind.CodeFence })
@@ -113,6 +124,7 @@ public sealed class MarkdownElementGenerator : VisualLineElementGenerator
 
     public override int GetFirstInterestedOffset(int startOffset)
     {
+        if (_table != null) return startOffset <= _lineStart ? _lineStart : -1;
         if (_diagramSource != null && !_diagramPreview) return startOffset <= _lineStart ? _lineStart : -1;
         foreach (var it in _items)
             if (it.Start >= startOffset) return it.Start;
@@ -121,6 +133,7 @@ public sealed class MarkdownElementGenerator : VisualLineElementGenerator
 
     public override VisualLineElement? ConstructElement(int offset)
     {
+        if (_table != null) return offset == _lineStart ? new TableElement(_editor, _table, _tableLength) : null;
         if (_diagramSource != null)
         {
             if (!_diagramPreview && offset == _lineStart)

@@ -44,6 +44,7 @@ public sealed class FolioEditor : TextEditor
     int _revealFirst = -1, _revealLast = -1;
     double _revealTime = -10;
     bool _tickRunning;
+    bool _revealPending, _mouseSelecting;
     ScrollViewer? _scroll;
     double _scrollTarget;
     bool _scrolling;
@@ -118,9 +119,14 @@ public sealed class FolioEditor : TextEditor
         area.MouseMove += OnAreaMouseMove;
         area.PreviewMouseMove += OnAreaPreviewMouseMove;
         area.PreviewMouseLeftButtonUp += OnAreaPreviewMouseUp;
-        area.MouseLeave += (_, _) => { if (_dragDiagram == null) SetHover(null, false); };
+        area.MouseLeave += (_, _) =>
+        {
+            if (_dragDiagram == null) SetHover(null, false);
+            SetTableHover(-1, -1, null);
+        };
         area.PreviewKeyDown += OnAreaKeyDown;
         IsKeyboardFocusWithinChanged += (_, _) => UpdateCaretVisibility();
+        area.LostMouseCapture += (_, _) => EndMouseSelection();
         DocumentChanged += (_, _) => AttachDocument(Document);
         PreviewMouseWheel += OnWheel;
         ThemeManager.Changed += ApplyTheme;
@@ -201,6 +207,7 @@ public sealed class FolioEditor : TextEditor
     void AttachDocument(TextDocument? doc)
     {
         _collapsed.Clear(); // Einklappungen gehören zum alten Dokument (AvalonEdit verwirft sie mit ihm)
+        _hoverTable = _hoverRow = -1;
         if (_doc != null) _doc.Changed -= OnDocChanged;
         _doc = doc;
         if (_doc != null) _doc.Changed += OnDocChanged;
@@ -319,6 +326,14 @@ public sealed class FolioEditor : TextEditor
     void UpdateReveal()
     {
         if (Document == null || Mode != EditorMode.Live || !IsMarkdown) return;
+        // Während die Maus eine Auswahl zieht, nichts auf- oder zuklappen: Sonst verschiebt eine Tabelle bzw. ein
+        // Diagramm, das zurück ins Bild springt, den Text unter der Maus – und es entsteht eine ungewollte Markierung.
+        if (_mouseSelecting && Mouse.LeftButton == MouseButtonState.Pressed)
+        {
+            _revealPending = true;
+            return;
+        }
+        _revealPending = false;
         var sel = TextArea.Selection;
         int first, last;
         if (!sel.IsEmpty)
@@ -328,9 +343,11 @@ public sealed class FolioEditor : TextEditor
             if (first > last) (first, last) = (last, first);
         }
         else first = last = TextArea.Caret.Line;
-        var info = Analysis.Line(TextArea.Caret.Line);
-        if (info is { BlockFirst: > 0 })
+        // Blöcke (Codeblock, Tabelle), in denen Cursor oder Auswahlenden liegen, ganz aufdecken
+        foreach (int n in new[] { TextArea.Caret.Line, first, last })
         {
+            var info = Analysis.Line(n);
+            if (info is not { BlockFirst: > 0 }) continue;
             first = Math.Min(first, info.BlockFirst);
             last = Math.Max(last, info.BlockLast);
         }
@@ -402,8 +419,12 @@ public sealed class FolioEditor : TextEditor
         var doc = Document;
         var want = new Dictionary<int, int>(); // erste Zeile → letzte Zeile
         if (doc != null)
+        {
             foreach (var b in Analysis.DiagramBlocks)
                 if (IsDiagramRendered(b) && b.BlockLast <= doc.LineCount) want[b.BlockFirst] = b.BlockLast;
+            foreach (var tb in Analysis.Tables)
+                if (IsTableRendered(Analysis.Line(tb.FirstLine)) && tb.LastLine <= doc.LineCount) want[tb.FirstLine] = tb.LastLine;
+        }
 
         for (int i = _collapsed.Count - 1; i >= 0; i--)
         {
@@ -428,7 +449,7 @@ public sealed class FolioEditor : TextEditor
     /// <summary>Diagramme, deren Einblenden noch läuft, neu zeichnen.</summary>
     bool AnimateDiagrams()
     {
-        if (_diagramShown.Count == 0 || Document == null) return false;
+        if ((_diagramShown.Count == 0 && _tableShown.Count == 0) || Document == null) return false;
         double now = Now;
         bool busy = false;
         var view = TextArea.TextView;
@@ -436,6 +457,11 @@ public sealed class FolioEditor : TextEditor
         foreach (var vl in view.VisualLines)
         {
             var info = Analysis.Line(vl.FirstDocumentLine.LineNumber);
+            if (IsTableRendered(info) && _tableShown.TryGetValue(info!.BlockHash, out var tt0))
+            {
+                if (now - tt0 < 0.5) { view.Redraw(vl); busy = true; }
+                continue;
+            }
             if (!IsDiagramRendered(info) || !_diagramShown.TryGetValue(info!.BlockHash, out var t0)) continue;
             if (now - t0 < 1.4) { view.Redraw(vl); busy = true; }
         }
@@ -563,6 +589,7 @@ public sealed class FolioEditor : TextEditor
 
     void OnAreaPreviewMouseUp(object sender, MouseButtonEventArgs e)
     {
+        EndMouseSelection();
         if (_dragDiagram == null) return;
         _dragDiagram = null;
         TextArea.ReleaseMouseCapture();
@@ -614,6 +641,112 @@ public sealed class FolioEditor : TextEditor
             return (src, b.BlockFirst);
         }
         return null;
+    }
+
+    // ───────────────────────────── Tabellen ─────────────────────────────
+
+    readonly Dictionary<(int Hash, int Width, string Theme, double Size), TableLayout> _tableCache = new();
+    readonly Dictionary<int, double> _tableShown = new();
+    int _hoverTable = -1, _hoverRow = -1;
+
+    /// <summary>Ist dieser Block gerade aufgedeckt (mindestens eine seiner Zeilen zeigt Quelltext)?</summary>
+    bool BlockRevealed(int first, int last) => Mode switch
+    {
+        EditorMode.Source => true,
+        EditorMode.Read => false,
+        _ => _revealFirst <= last && _revealLast >= first,
+    };
+
+    /// <summary>Wird die Tabelle dieser Zeile gerade als Raster gezeigt (statt als Quelltext)?</summary>
+    public bool IsTableRendered(MdLine? info) =>
+        info is { IsTable: true } && LiveFormatting && info.BlockLast > info.BlockFirst && !BlockRevealed(info.BlockFirst, info.BlockLast);
+
+    /// <summary>Vermessene Tabelle aus dem Zwischenspeicher (Schlüssel: Inhalt, Breite in 8-px-Stufen, Thema, Schriftgröße).</summary>
+    public TableLayout GetTableLayout(MdTable table, double maxWidth)
+    {
+        int bucket = (int)(maxWidth / 8);
+        var key = (table.Hash, bucket, ThemeManager.Current.Id, FontSize);
+        if (_tableCache.TryGetValue(key, out var layout)) return layout;
+        if (_tableCache.Count > 32) _tableCache.Clear();
+        layout = new TableLayout(table, bucket * 8, this, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        _tableCache[key] = layout;
+        return layout;
+    }
+
+    /// <summary>Sekunden, seit diese Tabelle (Inhalt) zum ersten Mal als Raster erschien – für das Einblenden.</summary>
+    public double TableAge(int hash)
+    {
+        double now = Now;
+        if (Perf("nofade")) return 99;
+        if (!_tableShown.TryGetValue(hash, out var t0))
+        {
+            if (_tableShown.Count > 64) _tableShown.Clear();
+            _tableShown[hash] = t0 = now;
+            StartTick();
+        }
+        return now - t0;
+    }
+
+    /// <summary>Zeile unter der Maus in der Tabelle, die in <paramref name="firstLine"/> beginnt (sonst -1).</summary>
+    public int HoverTableRow(int firstLine) => _hoverTable == firstLine ? _hoverRow : -1;
+
+    readonly record struct TableHit(TableElement Element, TableLayout Layout, Point Local, VisualLine Line);
+
+    /// <summary>Welche gezeichnete Tabelle liegt unter dem Punkt (in TextView-Koordinaten)? Local = relativ zur Rasterecke.</summary>
+    TableHit? TableAt(Point pInView)
+    {
+        var view = TextArea.TextView;
+        if (!view.VisualLinesValid) view.EnsureVisualLines();
+        var vl = view.GetVisualLineFromVisualTop(pInView.Y + view.VerticalOffset);
+        if (vl == null) return null;
+        foreach (var el in vl.Elements)
+        {
+            if (el is not TableElement te || te.Run is not { } run) continue;
+            var tl = vl.GetTextLine(te.VisualColumn);
+            double lineTop = vl.GetTextLineVisualYPosition(tl, VisualYPosition.LineTop) - view.VerticalOffset;
+            var local = new Point(pInView.X + view.HorizontalOffset - 1, pInView.Y - lineTop - TableElement.Top);
+            var layout = run.Layout;
+            if (local.X >= 0 && local.Y >= 0 && local.X < layout.Width && local.Y < layout.Height)
+                return new TableHit(te, layout, local, vl);
+        }
+        return null;
+    }
+
+    void SetTableHover(int table, int row, VisualLine? line)
+    {
+        if (table == _hoverTable && row == _hoverRow) return;
+        int oldTable = _hoverTable;
+        _hoverTable = table;
+        _hoverRow = row;
+        var view = TextArea.TextView;
+        if (line != null) view.Redraw(line);
+        if (oldTable > 0 && oldTable != table && Document != null && oldTable <= Document.LineCount)
+            view.Redraw(Document.GetLineByNumber(oldTable));
+    }
+
+    /// <summary>Klick in eine gezeichnete Tabelle: Link öffnen (Lesemodus bzw. Strg) oder Cursor in die Zelle setzen.</summary>
+    bool TableMouseDown(Point p)
+    {
+        if (TableAt(p) is not { } hit) return false;
+        if (Mode == EditorMode.Read || (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            if (hit.Layout.LinkAt(hit.Local) is { } url)
+            {
+                LinkActivated?.Invoke(url);
+                return true;
+            }
+            if (Mode == EditorMode.Read) return false;
+        }
+        var (r, c) = hit.Layout.HitTest(hit.Local);
+        var table = hit.Element.Table;
+        if (r < 0 || r >= table.Rows.Count || Document == null) return false;
+        var cells = table.Rows[r].Cells;
+        int target = c >= 0 && c < cells.Count ? cells[c].CaretTarget : Document.GetLineByNumber(table.Rows[r].Line).EndOffset;
+        SetTableHover(-1, -1, null);
+        TextArea.Focus();
+        TextArea.ClearSelection();
+        CaretOffset = Math.Clamp(target, 0, Document.TextLength);
+        return true;
     }
 
     // ───────────────────────────── kleine Animationen (Aufdecken, Checkbox) ─────────────────────────────
@@ -688,7 +821,7 @@ public sealed class FolioEditor : TextEditor
     {
         if (!LiveFormatting) return;
         var p = e.GetPosition(TextArea.TextView);
-        if (DiagramMouseDown(p))
+        if (DiagramMouseDown(p) || TableMouseDown(p))
         {
             e.Handled = true;
             return;
@@ -705,13 +838,23 @@ public sealed class FolioEditor : TextEditor
             {
                 LinkActivated?.Invoke(url);
                 e.Handled = true;
+                return;
             }
         }
+        _mouseSelecting = true; // AvalonEdit setzt jetzt den Cursor bzw. beginnt eine Auswahl
+    }
+
+    /// <summary>Maustaste los: aufgeschobenes Auf-/Zuklappen nachholen.</summary>
+    void EndMouseSelection()
+    {
+        if (!_mouseSelecting) return;
+        _mouseSelecting = false;
+        if (_revealPending) Dispatcher.BeginInvoke(UpdateReveal);
     }
 
     void OnAreaMouseMove(object sender, MouseEventArgs e)
     {
-        if (!LiveFormatting) { TextArea.Cursor = null; SetHover(null, false); return; }
+        if (!LiveFormatting) { TextArea.Cursor = null; SetHover(null, false); SetTableHover(-1, -1, null); return; }
         if (_dragDiagram != null) return;
         var p = e.GetPosition(TextArea.TextView);
         if (DiagramAt(p) is { } dh)
@@ -725,6 +868,16 @@ public sealed class FolioEditor : TextEditor
             return;
         }
         SetHover(null, false);
+        if (TableAt(p) is { } th)
+        {
+            var (row, _) = th.Layout.HitTest(th.Local);
+            bool header = row >= 0 && th.Element.Table.Rows[row].Header;
+            SetTableHover(th.Element.Table.FirstLine, header ? -1 : row, th.Line);
+            bool link = (Mode == EditorMode.Read || (Keyboard.Modifiers & ModifierKeys.Control) != 0) && th.Layout.LinkAt(th.Local) != null;
+            TextArea.Cursor = link ? Cursors.Hand : Mode == EditorMode.Read ? Cursors.Arrow : null;
+            return;
+        }
+        SetTableHover(-1, -1, null);
         bool hand = WidgetAt(p) != null
                     || ((Mode == EditorMode.Read || (Keyboard.Modifiers & ModifierKeys.Control) != 0) && LinkAt(p) != null);
         TextArea.Cursor = hand ? Cursors.Hand : null;

@@ -24,9 +24,12 @@ public static class Program
             Run($"Aufgaben und Punkte ({label})", () => Lists(nl));
             Run($"Codeblock ({label})", () => Fenced(nl));
             Run($"Zitat ({label})", () => Quote(nl));
+            Run($"Tabelle ({label})", () => TableCells(nl));
         }
         Run("Offener Codeblock bis Dokumentende", OpenFence);
         Run("Setext-Überschrift", Setext);
+        Run("Tabelle: leere Zellen, Escapes, <br>", TableEdges);
+        Run("Tabelle im Zitat bleibt Quelltext", TableInQuote);
         Run("Kodierungen", Encodings);
         DiagramTests.Register(Run);
 
@@ -135,6 +138,54 @@ public static class Program
         Eq(2, a.Line(2)!.QuoteDepth, "Tiefe 2");
         Eq("> |> > ", string.Join("|", Texts(t, a, MdStyle.Marker)), "Steuerzeichen");
         Eq(null, a.Line(4), "normal");
+    }
+
+    static void TableCells(string nl)
+    {
+        string t = "vorher" + nl + nl + "| Eigenschaft | Umsetzung |" + nl + "|:---|:---:|" + nl
+                   + "| Netz | **Keiner.** Siehe `a.exe` und [Doku](https://example.org) |" + nl + nl + "nachher";
+        var a = MarkdownAnalysis.Analyze(t);
+        var tb = a.TableAt(3) ?? throw new Exception("keine Tabelle in Zeile 3");
+        Eq(5, tb.LastLine, "letzte Zeile");
+        Eq(2, tb.Columns, "Spalten");
+        Eq(2, tb.Rows.Count, "Zeilen (ohne Trennzeile)");
+        Eq(true, tb.Rows[0].Header, "Kopfzeile");
+        Eq(5, tb.Rows[1].Line, "Zeilennummer");
+        Eq(MdAlign.Left, tb.Align[0], "links");
+        Eq(MdAlign.Center, tb.Align[1], "mittig");
+        var c = tb.Rows[1].Cells[1];
+        Eq("Keiner. Siehe a.exe und Doku", c.Text, "Anzeigetext");
+        Eq("Keiner.", c.Text.Substring(c.Runs[0].Start, c.Runs[0].Length), "fett");
+        Eq(MdStyle.Bold, c.Runs[0].Style, "fett Stil");
+        var code = c.Runs.First(r => (r.Style & MdStyle.Code) != 0);
+        Eq("a.exe", c.Text.Substring(code.Start, code.Length), "Code");
+        Eq("Doku", c.Text.Substring(c.Links[0].Start, c.Links[0].Length), "Link");
+        Eq("https://example.org", c.Links[0].Url, "Linkziel");
+        Eq("|", t.Substring(c.CaretTarget + 1, 1), "Cursor hinter Zellinhalt");
+        Eq(true, a.Line(4)!.IsTable, "Trennzeile gehört dazu");
+        Eq(3, a.Line(4)!.BlockFirst, "Blockanfang");
+        Eq(null, a.Line(7), "danach");
+    }
+
+    static void TableEdges()
+    {
+        string t = "| A | B |\n|---|---|\n|  | x \\| y<br>z |\n| nur eins |";
+        var a = MarkdownAnalysis.Analyze(t);
+        var tb = a.TableAt(1) ?? throw new Exception("keine Tabelle");
+        Eq(3, tb.Rows.Count, "Zeilen");
+        var empty = tb.Rows[1].Cells[0];
+        Eq("", empty.Text, "leere Zelle");
+        Eq(t.IndexOf("|  |", StringComparison.Ordinal) + 2, empty.CaretTarget, "Cursor in leerer Zelle");
+        Eq("x | y\nz", tb.Rows[1].Cells[1].Text, "Escape und <br>");
+        Eq(2, tb.Rows[2].Cells.Count, "aufgefüllt");
+    }
+
+    static void TableInQuote()
+    {
+        string t = "> | A | B |\n> |---|---|\n> | 1 | 2 |";
+        var a = MarkdownAnalysis.Analyze(t);
+        Eq(0, a.Tables.Count(), "keine Rastertabelle");
+        Eq(false, a.Line(1)?.IsTable ?? false, "Zeile 1");
     }
 
     static void Setext()

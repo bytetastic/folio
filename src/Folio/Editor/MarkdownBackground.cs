@@ -70,7 +70,7 @@ public sealed class MarkdownBackground : IBackgroundRenderer
                 double y = Math.Round(top + vl.Height / 2) + 0.5;
                 dc.DrawLine(_editor.Pen(t.Rule, 1), new Point(0, y), new Point(width, y));
             }
-            if (info is { Kind: MdLineKind.Code or MdLineKind.CodeFence }) continue;
+            if (info is { Kind: MdLineKind.Code or MdLineKind.CodeFence } || _editor.IsTableRendered(info)) continue;
 
             // Inline-Code: weiche Kapseln hinter dem Text
             foreach (var s in a.SpansIn(dl.Offset, dl.EndOffset))

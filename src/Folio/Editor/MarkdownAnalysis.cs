@@ -64,14 +64,53 @@ public sealed class MdLine
     public int BlockFirst, BlockLast;
     /// <summary>Codeblock mit Sprache „mermaid“ – wird als Diagramm gezeichnet.</summary>
     public bool IsDiagram;
+    /// <summary>Zeile einer Tabelle auf oberster Ebene – wird als Raster gezeichnet.</summary>
+    public bool IsTable;
     /// <summary>Codeblock hat einen schließenden Zaun.</summary>
     public bool Closed;
-    /// <summary>Fingerabdruck des Blockinhalts (nur Diagramme) – ändert er sich, wird das Diagramm neu gezeichnet.</summary>
+    /// <summary>Fingerabdruck des Blockinhalts (Diagramme, Tabellen) – ändert er sich, wird der Block neu gezeichnet.</summary>
     public int BlockHash;
 }
 
+/// <summary>Ausrichtung einer Tabellenspalte (aus der Trennzeile, z. B. <c>|:---:|</c>).</summary>
+public enum MdAlign { None, Left, Center, Right }
+
+/// <summary>Formatierter Abschnitt im Anzeigetext einer Zelle.</summary>
+public readonly record struct MdRun(int Start, int Length, MdStyle Style);
+
 /// <summary>
-/// Ergebnis einer Markdown-Analyse: Bereiche mit Stil, ersetzte Elemente und die Art jeder Zeile.
+/// Eine Tabellenzelle, fertig zum Zeichnen: Anzeigetext ohne Steuerzeichen (aus <c>**x**</c> wird <c>x</c>,
+/// <c>\|</c> wird <c>|</c>, <c>&lt;br&gt;</c> ein Zeilenumbruch), dazu Formatierung und Links im Anzeigetext.
+/// </summary>
+public sealed class MdCell
+{
+    public string Text = "";
+    public List<MdRun> Runs = new();
+    /// <summary>Links mit Start/Länge im Anzeigetext.</summary>
+    public List<MdLink> Links = new();
+    /// <summary>Hierhin springt der Cursor, wenn man auf die Zelle klickt (Dokument-Offset hinter dem Zellinhalt).</summary>
+    public int CaretTarget;
+}
+
+public sealed class MdTableRow
+{
+    public bool Header;
+    /// <summary>Zeile im Dokument (1-basiert).</summary>
+    public int Line;
+    public List<MdCell> Cells = new();
+}
+
+/// <summary>Eine Tabelle auf oberster Ebene, die als Raster gezeichnet wird.</summary>
+public sealed class MdTable
+{
+    public int FirstLine, LastLine, Hash;
+    public int Columns;
+    public List<MdAlign> Align = new();
+    public List<MdTableRow> Rows = new();
+}
+
+/// <summary>
+/// Ergebnis einer Markdown-Analyse:Bereiche mit Stil, ersetzte Elemente und die Art jeder Zeile.
 /// Kennt kein WPF – Zeilen sind 1-basiert wie in AvalonEdit.
 /// </summary>
 public sealed class MarkdownAnalysis
@@ -91,6 +130,8 @@ public sealed class MarkdownAnalysis
     readonly List<MdLink> _links = new();
     readonly HashSet<int> _quoteLines = new();
     readonly Dictionary<int, MdLine> _lines = new();
+    readonly Dictionary<int, MdTable> _tables = new();
+    readonly List<Table> _pendingTables = new();
     int[] _lineStarts = { 0 };
     int _maxSpanLength;
 
@@ -112,6 +153,11 @@ public sealed class MarkdownAnalysis
                 if (kv.Value.IsDiagram && kv.Key == kv.Value.BlockFirst) yield return kv.Value;
         }
     }
+
+    /// <summary>Tabelle, die in dieser Zeile beginnt (nur Tabellen auf oberster Ebene).</summary>
+    public MdTable? TableAt(int firstLine) => _tables.TryGetValue(firstLine, out var t) ? t : null;
+
+    public IEnumerable<MdTable> Tables => _tables.Values;
 
     public bool HasWidgetIn(int start, int end)
     {
@@ -160,6 +206,7 @@ public sealed class MarkdownAnalysis
             h.Add(l.BlockFirst - line);
             h.Add(l.BlockLast - line);
             h.Add(l.BlockHash);
+            h.Add(l.IsTable);
         }
         foreach (var s in SpansIn(ls, le)) h.Add((s.Start - ls, s.Length, s.Style));
         foreach (var w in _widgets)
@@ -193,7 +240,10 @@ public sealed class MarkdownAnalysis
                     SetLines(t.Span, MdLineKind.Rule);
                     _spans.Add(new MdSpan(t.Span.Start, t.Span.Length, MdStyle.Marker));
                     break;
-                case Table tb: SetLines(tb.Span, MdLineKind.Table); break;
+                case Table tb:
+                    SetLines(tb.Span, MdLineKind.Table);
+                    if (tb.Parent is MarkdownDocument) _pendingTables.Add(tb); // in Zitaten/Listen bleibt der Quelltext stehen
+                    break;
                 case HtmlBlock hb: SetLines(hb.Span, MdLineKind.Html); break;
                 case ListItemBlock li: AddListItem(text, li); break;
                 case EmphasisInline e: AddEmphasis(e); break;
@@ -215,6 +265,10 @@ public sealed class MarkdownAnalysis
         _spans.Sort((x, y) => x.Start.CompareTo(y.Start));
         foreach (var s in _spans) _maxSpanLength = Math.Max(_maxSpanLength, s.Length);
         _widgets.Sort((x, y) => x.Start.CompareTo(y.Start));
+        _links.Sort((x, y) => x.Start.CompareTo(y.Start));
+        // Tabellen erst jetzt: die Zellen brauchen die fertig sortierten Bereiche (fett, Code, Links …)
+        foreach (var tb in _pendingTables) AddTable(text, tb);
+        _pendingTables.Clear();
     }
 
     static int[] ComputeLineStarts(string text)
@@ -430,5 +484,166 @@ public sealed class MarkdownAnalysis
         _spans.Add(new MdSpan(start + open, labelEnd - start - open, l.IsImage ? MdStyle.Muted : MdStyle.Link));
         _spans.Add(new MdSpan(labelEnd, end - labelEnd, MdStyle.Marker));
         if (!l.IsImage && l.Url != null) _links.Add(new MdLink(start, end - start, l.Url));
+    }
+
+    // ───────────────────────────── Tabellen ─────────────────────────────
+
+    static readonly System.Text.RegularExpressions.Regex HtmlBreak =
+        new(@"^<br\s*/?>$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    void AddTable(string text, Table tb)
+    {
+        if (tb.Span.IsEmpty) return;
+        int first = LineOf(tb.Span.Start), last = LineOf(Math.Min(tb.Span.End, Math.Max(0, text.Length - 1)));
+        if (last <= first || last > _lineStarts.Length) return;
+
+        int blockStart = LineStart(first), blockEnd = LineEnd(text, last);
+        var t = new MdTable
+        {
+            FirstLine = first,
+            LastLine = last,
+            Hash = text.Substring(blockStart, blockEnd - blockStart).GetHashCode(),
+        };
+        foreach (var block in tb)
+        {
+            if (block is not TableRow row || row.Span.IsEmpty) continue;
+            int line = LineOf(row.Span.Start);
+            var r = new MdTableRow { Header = row.IsHeader, Line = line };
+            var segments = CellSegments(text, line);
+            int i = 0;
+            foreach (var cb in row)
+            {
+                if (cb is not TableCell cell) continue;
+                r.Cells.Add(BuildCell(text, cell, i < segments.Count ? segments[i] : (LineEnd(text, line), LineEnd(text, line))));
+                i++;
+            }
+            t.Rows.Add(r);
+        }
+        if (t.Rows.Count == 0) return;
+        foreach (var r in t.Rows) t.Columns = Math.Max(t.Columns, r.Cells.Count);
+        for (int c = 0; c < t.Columns; c++)
+        {
+            var a = c < tb.ColumnDefinitions.Count ? tb.ColumnDefinitions[c].Alignment : null;
+            t.Align.Add(a switch
+            {
+                TableColumnAlign.Left => MdAlign.Left,
+                TableColumnAlign.Center => MdAlign.Center,
+                TableColumnAlign.Right => MdAlign.Right,
+                _ => MdAlign.None,
+            });
+        }
+        // fehlende Zellen am Zeilenende auffüllen – das Raster bleibt rechteckig
+        foreach (var r in t.Rows)
+            while (r.Cells.Count < t.Columns) r.Cells.Add(new MdCell { CaretTarget = LineEnd(text, r.Line) });
+
+        for (int n = first; n <= last; n++)
+        {
+            var l = LineInfo(n);
+            l.IsTable = true;
+            l.BlockFirst = first;
+            l.BlockLast = last;
+            l.BlockHash = t.Hash;
+        }
+        _tables[first] = t;
+    }
+
+    /// <summary>Bereiche zwischen den | einer Tabellenzeile (Dokument-Offsets) – für Klicks in leere Zellen.</summary>
+    List<(int Start, int End)> CellSegments(string text, int line)
+    {
+        var list = new List<(int, int)>();
+        int p = LineStart(line), end = LineEnd(text, line);
+        while (p < end && text[p] == ' ') p++;
+        if (p < end && text[p] == '|') p++;
+        int segStart = p;
+        for (; p < end; p++)
+        {
+            if (text[p] == '\\') { p++; continue; }
+            if (text[p] != '|') continue;
+            list.Add((segStart, p));
+            segStart = p + 1;
+        }
+        if (text.AsSpan(segStart, end - segStart).Trim().Length > 0) list.Add((segStart, end));
+        return list;
+    }
+
+    MdCell BuildCell(string text, TableCell cell, (int Start, int End) segment)
+    {
+        var c = new MdCell();
+        int s = cell.Span.IsEmpty ? -1 : cell.Span.Start, e = cell.Span.IsEmpty ? -1 : Math.Min(cell.Span.End + 1, text.Length);
+        if (s >= 0)
+        {
+            while (s < e && char.IsWhiteSpace(text[s])) s++;
+            while (e > s && char.IsWhiteSpace(text[e - 1])) e--;
+        }
+        if (s < 0 || e <= s)
+        {
+            // leere Zelle: Cursor hinter „| “
+            int target = segment.Start;
+            if (target < segment.End && text[target] == ' ') target++;
+            c.CaretTarget = target;
+            return c;
+        }
+        c.CaretTarget = e;
+
+        // Formatierung je Zeichen aus den Bereichen der Analyse
+        int len = e - s;
+        var styles = new MdStyle[len];
+        var brSpans = new HashSet<int>();
+        foreach (var span in SpansIn(s, e))
+        {
+            int a = Math.Max(span.Start, s), b = Math.Min(span.End, e);
+            for (int k = a; k < b; k++) styles[k - s] |= span.Style;
+            if (span.Style == MdStyle.Muted && span.Start >= s && span.End <= e && HtmlBreak.IsMatch(text.AsSpan(span.Start, span.Length).ToString()))
+                brSpans.Add(span.Start);
+        }
+
+        var sb = new System.Text.StringBuilder(len);
+        var map = new int[len + 1]; // Quelltext-Index → Index im Anzeigetext
+        var runStyles = new List<MdStyle>(len);
+        for (int k = 0; k < len; k++)
+        {
+            map[k] = sb.Length;
+            int at = s + k;
+            var st = styles[k];
+            if (brSpans.Contains(at))
+            {
+                int brLen = text.IndexOf('>', at) - at + 1;
+                for (int j = 1; j < brLen && k + j < len; j++) map[k + j] = sb.Length;
+                sb.Append('\n');
+                runStyles.Add(MdStyle.None);
+                k += brLen - 1;
+                continue;
+            }
+            if ((st & MdStyle.Marker) != 0) continue;
+            char ch = text[at];
+            // Backslash-Escapes: \| ist in Tabellen auch in `Code` ein |, sonst gilt CommonMark
+            if (ch == '\\' && k + 1 < len)
+            {
+                char next = text[at + 1];
+                bool code = (st & MdStyle.Code) != 0;
+                if ((code && next == '|') || (!code && char.IsAsciiLetterOrDigit(next) == false && next > ' ' && next < 127))
+                    continue;
+            }
+            sb.Append(ch);
+            runStyles.Add(st & ~MdStyle.Marker);
+        }
+        map[len] = sb.Length;
+        c.Text = sb.ToString();
+
+        for (int k = 0; k < runStyles.Count;)
+        {
+            int j = k;
+            while (j < runStyles.Count && runStyles[j] == runStyles[k]) j++;
+            if (runStyles[k] != MdStyle.None) c.Runs.Add(new MdRun(k, j - k, runStyles[k]));
+            k = j;
+        }
+        foreach (var l in _links)
+        {
+            if (l.Start >= e) break;
+            if (l.Start + l.Length <= s) continue;
+            int a = map[Math.Max(l.Start, s) - s], b = map[Math.Min(l.Start + l.Length, e) - s];
+            if (b > a) c.Links.Add(new MdLink(a, b - a, l.Url));
+        }
+        return c;
     }
 }

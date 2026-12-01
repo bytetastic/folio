@@ -8,7 +8,12 @@ namespace Folio.Editor;
 /// <summary>Schriften, Größen und Zeilenabstände des Editors an einer Stelle.</summary>
 public static class Typography
 {
-    public static readonly FontFamily Body = new("Segoe UI Variable Text, Segoe UI");
+    /// <summary>
+    /// Klassische Segoe UI statt „Segoe UI Variable Text“: Mischt eine Zeile fett und normal, misst WPF mit der variablen
+    /// Schrift den Text hinter dem fetten Abschnitt zu breit (01.12.2026 gemessen: +14 px bei 15 px Schrift) – er wirkt
+    /// dann wie in einer fremden Schrift gesetzt. Mit der statischen Segoe UI stimmen die Breiten exakt.
+    /// </summary>
+    public static readonly FontFamily Body = new("Segoe UI");
     public static readonly FontFamily Display = new("Segoe UI Variable Display, Segoe UI");
     public static readonly FontFamily Mono = new("Cascadia Mono, Consolas");
     public static readonly Typeface IconFace = new(new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);

@@ -25,6 +25,7 @@ public sealed class MarkdownColorizer : DocumentColorizingTransformer
         if (le <= ls) return;
         var st = _editor.StyleOfLine(n);
         var info = a.Line(n);
+        if (_editor.IsTableRendered(info)) return; // als Raster gezeichnet
 
         // ── ganze Zeile ──
         if (info != null)
